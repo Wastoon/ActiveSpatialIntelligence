@@ -1,0 +1,30 @@
+__pycache__/
+*.py[cod]
+.pytest_cache/
+
+venv/
+.venv/
+
+wandb/
+checkpoints/
+weights/
+# Local datasets, debug exports, and generated assets are intentionally kept
+# out of version control. The repository should contain the processing code,
+# not downloaded ADT/OXE data or derived HDF5/images/point clouds.
+/assets/
+third_party/Pi3/.git/
+third_party/Pi3/examples/
+data/
+
+*.pth
+*.pt
+*.safetensors
+*.bin
+*.h5
+*.tfrecord*
+*.mp4
+*.ply
+*.png
+
+.env
+.DS_Store

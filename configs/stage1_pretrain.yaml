@@ -1,0 +1,40 @@
+# configs/stage1_pretrain.yaml
+# ==============================================================================
+# GSBS-Agent Stage 1: Slot-RVQ-VAE 自监督物理语义标记化训练配置
+# ==============================================================================
+
+# 1. 磁盘与日志路径配置
+data:
+  h5_train_path: "data/aria_digital_twin_train.h5"
+  h5_val_path: "data/aria_digital_twin_val.h5"
+  save_dir: "checkpoints/stage1_pretrain"
+
+# 2. 前端网络架构超参数
+model:
+  num_slots: 12                # 场景内并行竞争发现的实例物体上限
+  slot_dim: 256                # 插槽向量的隐式特征通道维度
+  sid_length: 6                # 🚀 自学习涌现的物理语义 ID 长度 (Token 数)
+  codebook_size: 1024          # 每层残差量子化（RVQ）码本的词典尺寸
+  img_size: 64                 # 空间重构与点云分辨率宽高
+
+# 3. 训练与优化器策略
+training:
+  epochs: 50
+  batch_size: 64
+  lr: 0.0004                   # 初始学习率 (4e-4)
+  weight_decay: 0.0001
+  num_workers: 4
+  clip_grad_norm: 1.0
+
+# 4. 联合损失矩阵权重均衡系数 (Total Loss = α*RGB + β*Geom + γ*SigLIP + δ*Commit)
+loss_weights:
+  alpha: 1.0                   # 2D 视觉外观重构损失系数
+  beta: 2.5                    # 🚀 π³ 3D空间几几何度量一致性损失系数 (最高加权，强迫度量校准)
+  gamma: 1.5                   # SigLIP 开放世界跨模态文本语义锚定损失系数
+  delta: 0.1                   # RVQ 码本稳定承诺约束损失系数
+
+# 5. 监控云端仪表盘
+logging:
+  wandb_project: "ActiveSpatialIntelligence"
+  log_interval: 10             # 每隔 10 个 Step 打点一次标量 Loss
+  vis_interval: 100            # 每隔 100 个 Step 上传一次自学出的物体分割 Mask

@@ -1,0 +1,45 @@
+# configs/stage2_ppo_agent.yaml
+# ==============================================================================
+# GSBS-Agent Stage 2: 生成式大模型空间大脑 PPO 原型配置
+# ==============================================================================
+
+# 1. 第一阶段冻结的前端权重路径
+frontend:
+  pretrained_weight_path: "checkpoints/stage1_pretrain/gsbs_front_best.pth"
+  num_slots: 12
+  slot_dim: 256
+  sid_length: 6
+  codebook_size: 1024
+  img_size: 64
+  coord_vocab_size: 100        # System 2 显式量化几几何坐标格子数 (0-99)
+  min_bound: -5.0              # 物理世界边界：负 5 米
+  max_bound: 5.0               # 物理世界边界：正 5 米
+
+# 2. 强化学习大模型中枢配置
+agent_brain:
+  base_llm_name: "weights/gpt2" # Local smoke-test LLM; replace with an audited VLM path for real experiments.
+  max_context_length: 2048
+  temperature: 0.2
+
+# 3. PPO 强化学习算法核心参数 (通常对接 verl 框架运行)
+ppo:
+  epochs: 20
+  actor_lr: 0.00001            # Actor 学习率 (1e-5 极小步伐，保护空间常识)
+  critic_lr: 0.00005           # Critic 学习率 (5e-5)
+  batch_size: 16
+  rollout_size: 128            # 每次交互采样轨迹数
+  gamma: 0.99                  # 时序折扣因子
+  lam: 0.95                    # GAE 参数
+  clip_ratio: 0.2              # PPO 裁剪概率边界
+  behavior_clone_coef: 0.1     # OEX 离线动作监督的辅助权重；真实环境 PPO 接入后可下调
+
+# 4. 具身控制与主动感知奖励函数矩阵配置 (Reward Engineering)
+reward:
+  task_success_reward: 10.0    # 精准控制/找物/抓取成功基础得分
+  heavy_tool_call_penalty: -0.2 # 高频调用外部视觉工具的代价
+  high_entropy_action_penalty: -1.0 # 🚀 在不确定性高(Token熵大)时盲目动作的强惩罚
+  action_fail_penalty: -5.0    # 物理碰撞/抓空/轨迹失败惩罚
+
+# 5. 主动推理状态机超参数
+active_perception:
+  uncertainty_threshold: 2.5   # 🚀 Token 困惑度(Perplexity)触发 [LOOK_CLOSELY] 主动探寻的阈值

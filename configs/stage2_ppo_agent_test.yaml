@@ -1,0 +1,26 @@
+frontend:
+  pretrained_weight_path: "checkpoints/dev/frontend_dummy.pth"
+  num_slots: 12
+  slot_dim: 256
+  sid_length: 6
+  codebook_size: 1024
+  img_size: 64
+  coord_vocab_size: 100
+  min_bound: -5.0
+  max_bound: 5.0
+
+ppo:
+  actor_lr: 1e-5
+  critic_lr: 5e-5
+  clip_ratio: 0.2
+  epochs: 2
+  behavior_clone_coef: 0.1
+
+active_perception:
+  uncertainty_threshold: 2.5
+
+reward:
+  task_success_reward: 10.0
+  high_entropy_action_penalty: -5.0
+  action_fail_penalty: -10.0
+  heavy_tool_call_penalty: -0.5

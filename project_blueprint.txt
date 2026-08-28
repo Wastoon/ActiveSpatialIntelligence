@@ -1,0 +1,193 @@
+📑 SYSTEM CONTEXT & METADATA (系统元数据与上下文)
+```toml
+[meta]
+project_name = "Metric-Calibrated Active Spatial Memory via Self-Learned Embodied Tokenization"
+short_name = "GSBS-Agent (Generative Spatial Belief State)"
+paradigm = "AI-Native Embodied Belief State System (System 1 + System 2 Hybrid)"
+core_principle = "Reject static VQA benchmarking. Universal world state must be online-maintained, tokenized, and actively updated."
+current_epoch = 2026
+
+[vocabulary_protocol]
+object_state_schema = "[SID_Tokens (4-8 tokens)] + [Geometry_Tokens (6 tokens: X, Y, Z, S_x, S_y, S_z)]"
+sid_properties = "Discrete, hierarchical (coarse-to-fine), text-aligned via SigLIP anchoring, learned via Residual Vector Quantization (RVQ)."
+```
+
+
+
+🧠 CORE SCIENTIFIC PROBLEMS (核心解决的四个子科学问题)
+Persistent Spatial Memory（持久化空间记忆）：将 3D 世界状态解耦为对象级（Object-Centric）的离散 Token 列表。长时序记忆的维护退化为 LLM 最擅长处理的“结构化文本编辑”，避免了强塞全量视频帧导致的上下文爆炸（Context Explosion）。
+Metric-Calibrated System（度量校准融合）：语义与物性泛化由大模型直觉（System 1）建模，空间几何坐标/尺寸由显式度量解算（System 2）估计；厘米级结论必须依赖 ADT 等真值评估验证。
+Active Spatial Intelligence（主动感知）：将空间与语义的不确定性（Uncertainty）建模为离散 Token 自回归预测的信息熵（Perplexity / 熵）。当 Perplexity 超过设定阈值，Agent 应倾向触发主动探索候选动作；该策略收益需要通过闭环评估确认。
+Action-Perception Closed Loop（行动闭环）：世界模型、几何、语义、动作共享同一套统一词表（Unified Vocabulary），动作物理反馈失败直接转化为预测误差（Prediction Error）写回上下文，纠正下一次空间信念。
+
+🗺️ ADVANCED FRONTEND TOOLKITS (前沿底座选型)
+为了提升 3D 几何度量的一致性和开放世界长尾语义的精细分割，系统前端优先评估以下两类模型：
+几何测距底座（π³ Network）：采用 Scalable Permutation-Equivariant Visual Geometry Learning 架构，从连续图像或任意视角视频流中估计相机位姿（Camera Poses）和尺度一致的稠密局部点云图（Local Point Maps），用于缓解单目深度模型的尺度漂移与帧间闪烁问题。
+语义对齐底座（SigLIP 系列）：利用基于 Sigmoid Loss 的语言-图像预训练网络。相比传统 CLIP，其对局部、长尾、细粒度物体实例（Region-level Object Instances）的特征捕捉通常更适合区域级语义对齐，可作为 Slot-Attention 局部特征的语义蒸馏来源。
+
+🛠️ MODULE ARCHITECTURE DIAGRAM (系统四大核心代码类模块)
+                       [ INPUT: Video Stream / Multi-view Frames (T, C, H, W) ]
+                                                  │
+                                                  ▼
+┌──────────────────────────────────────────────────────────────────────────────────────────────────┐
+│ MODULE 1: Instance-Slot & Semantic Anchoring (实例分割与语义锚定)                               │
+│ ├─ Input: RGB + Depth & Point-Map (via π³)                                                      │
+│ ├─ Action: Slot-Attention cross-competition for unsupervised object discovery.                   │
+│ └─ Alignment: Distill/Align localized Slot Features to SigLIP embedding via Contrastive Loss.   │
+└─────────────────────────────────────────────────┬────────────────────────────────────────────────┘
+                                                  │ (Aligned Layer-Continuous Object Slots)
+                                                  ▼
+┌──────────────────────────────────────────────────────────────────────────────────────────────────┐
+│ MODULE 2: Residual Quantizer Engine (RVQ-VAE Encoder/Decoder)                                    │
+│ ├─ Input: Contextual Slot Vector for each discovered object.                                     │
+│ ├─ Quantization: Multilayer RVQ (Codebook Size=1024) squeezes vector into 4-8 discrete tokens.   │
+│ └─ Output: Semantic Identifier (SID) per instance. Top layers = Affordance; Bottom = Details.     │
+└─────────────────────────────────────────────────┬────────────────────────────────────────────────┘
+                                                  │ (Instantaneous Object SID Tokens)
+                                                  ▼
+┌──────────────────────────────────────────────────────────────────────────────────────────────────┐
+│ MODULE 3: Spatiotemporal Memory Buffer (时空记忆缓冲区)                                          │
+│ ├─ Input: Instantaneous SIDs + Camera Extrinsics/Odometry (via π³).                              │
+│ ├─ Metric Lift: Inverse Perspective Projection (Mask + Depth + Intrinsics) -> 3D Point Clouds.   │
+│ ├─ Geometry Quantization: PCA bounding box -> Quantized Bounding Box Tokens [X,Y,Z, S_x,S_y,S_z]. │
+│ └─ Maintenance: Long-term cache refresh via SID/spatial matching and temporal smoothing.         │
+└─────────────────────────────────────────────────┬────────────────────────────────────────────────┘
+                                                  │ (Structured Memory State Code: [SID] + [Geometry])
+                                                  ▼
+┌──────────────────────────────────────────────────────────────────────────────────────────────────┐
+│ MODULE 4: Generative Spatial Reasoner (生成式空间推理器 / LLM Brain)                              │
+│ ├─ Input: Memory Buffer String + Downstream Task Prompts (Text / VQA / Control Query).           │
+│ ├─ Uncertainty Check: Monitor Perplexity of Geometry/SID tokens.                                 │
+│ └─ Decision Cycle: If Entropy > Target -> Output Active Perception Action Tokens (e.g. Look).     │
+│                    If Entropy < Target -> Output final Answer or Robotic Motion Trajectories.    │
+└──────────────────────────────────────────────────────────────────────────────────────────────────┘
+
+
+📦 DATA PROCESSING & LABELLING SCHEMA (低硬件依赖数据清洗协议)
+本系统对原始数据集的物理真值标签（GT）依赖极低。无需任何人工 Instance 标注，所有空间结构均靠离参自监督模型（π³ + SigLIP）进行前置蒸馏。
+1. 黄金资产库选择
+Aria Digital Twin (ADT)：提供第一视角绝对真值轨迹和眼动追踪。用于度量校准与主动感知的离线定量评估验证。
+Ego4D (Forensics/MCQ)：海量野外第一视角视频。用于训练 VQ-VAE 的 Open-set 泛化词表。
+Open X-Embodiment (OXE)：自带机器人 Action 标签。用于动作控制闭环微调。
+2. 统一组织形式 (Unified WebDataset/HDF5 Format)
+所有用于训练的数据流必须统一打包为以下机器可读的二进制字典 Schema：
+```python
+{
+    "episode_id": "string",
+    "frames": {
+        "rgb": "(T, C, H, W) tensor",       # 原始视频像素输入
+        "depth": "(T, 1, H, W) tensor",     # 由 𝝅³ 模型生成的伪真值 (Scale-consistent Depth Map)
+        "normal": "(T, 3, H, W) tensor"     # 由 𝝅³ 模型生成的伪真值 (Surface Normal Map)
+    },
+    "ego_motion": "(T, 4, 4) tensor",       # 相机外参/里程计轨迹矩阵 (来自 ADT 或 SLAM 后处理)
+    "gt_instances_evaluation_only": {      # 🚨 警告：训练集严禁读取，仅用于测试集指标对比评估
+        "3d_bboxes": "(T, N, 6) tensor",    # 物体绝对物理 3D 边界框 (x,y,z,sx,sy,sz)
+        "text_labels": ["list of strings"]  # 对应物体的人类文本语义标签
+    }
+}
+```
+
+
+
+🚀 SYSTEM EXECUTION PLAN (大模型/Agent两阶段执行计划)
+STAGE 1: Perception Bootstrapping & Tokenizer Pretraining (前端感知与物理码本自监督筑基)
+目标：构建一个能稳定将高维连续物理世界视频解耦并压缩为 4-8 位原生物理语义离散 Token（SID）的编码器。
+第 1 步：离线特征挂载：启动 Pi3-Network 和 SigLIP-Large，对 ADT 及 Ego4D 原始视频包进行批量全量特征蒸馏，生成上述统一 Schema 的 HDF5 离散数据库。
+第 2 步：构建 Slot-RVQ-VAE 网络：实例化 SlotAttentionAggregator 竞争机制类，后接 ResidualQuantizerEngine。设置 Codebook 尺寸为 1024，残差层数（即 SID 长度）设为 6。
+第 3 步：自监督重构训练：设计联合损失函数矩阵 \(\mathcal{L}_{total} = \alpha \mathcal{L}_{rgb} + \beta \mathcal{L}_{geometry} + \gamma \mathcal{L}_{siglip} + \delta \mathcal{L}_{quantization}\)。
+利用全图阿尔法混合重构算 \(\mathcal{L}_{rgb}\)。
+重构 π³ 稠密点云算 \(\mathcal{L}_{geometry}\) 以刻入度量常识。
+迫使 Slot 量化前的特征贴近 SigLIP 原始特征算 \(\mathcal{L}_{siglip}\)，强行注入人类文本语义对齐先验。
+
+第 4 步：冻结（Freeze）前端网络：当 Decoder 重构出的 3D Mask 与度量深度图收敛、且同一个物体实例在时序上的 SID 编辑距离趋近于零时，冻结模块 1 与模块 2 的全部权重。此时，前端已演进为一个稳定的 3D 具身物理世界 Token 打印机。
+STAGE 2: Generative Reasoning & Active Policy Loop (大模型脑部空间记忆与主动感知微调)
+目标：让大模型学习使用空间信念状态，并研究“主动看世界”是否能降低空间 Token 的不确定性，从而改善最终行动。
+第 1 步：扩展模型词表与词对齐：在大模型（LLM/VLM Base）的词表中扩充 1024 个专属的 SID 特征 Token 词位，利用第一阶段学到的码本嵌入（Codebook Embedding）进行零阶初始化。
+第 2 步：记忆缓冲串构建：编写确定性几何工具。在测试或游戏/仿真运行期，将模块 1 吐出的物体 2D 掩码和模块 2 吐出的深度伪真值直接进行反向透视投影，聚类解算出物体的 3D 边界框，量化为位置/尺寸 Token，与 4-8 位的 SID Token 拼接，实时喂进大模型的 KV-Cache 缓冲区。
+第 3 步：基于强化学习（RL）的主动策略微调：
+框架选型：引入 verl（VolcEngine Reinforcement Learning）强化学习框架，配置 PPO 算法。
+下游评估任务设计：在无实体机器的情况下，直接挂载公开测试集或虚拟 3D 游戏（如 Minecraft / Unity 沙盒）API。下达长时序时空量化推理指令（如：“茶几上的物体是什么？离电视多远？请控制 Avatar 走过去抓取它”）。
+具身奖励函数（Reward Engineering）：
+\(\text{Reward}=R_{task\_success}-\lambda \cdot \text{Cost}_{heavy\_tool\_call}-\gamma \cdot \text{Entropy}_{belief\_state}\)
+大模型若在空间信息不确定（SID/几何 Token 困惑度高）时盲目下达抓取动作，应由环境反馈记录为失败或显著负奖励。
+逼迫大模型在发现上下文 Perplexity 偏高时，优先输出策略动作 Token：[Action_Look_Around]、[Action_Move_Closer]（主动感知）。
+随着视点拉近，前端重新输出的 SID/Geometry Token 分布应更集中；若任务成功率和误差指标同步改善，策略可获得更高奖励。
+
+
+
+第 4 步：空间信念评估：在完成 PPO 微调后，评估大模型是否能利用结构化记忆进行长时序、复杂遮挡物体的量化 3D 找物与避障测试。对比 Baseline 模型，输出消融实验数据。
+学术叙事需要围绕可检验的 Motivation、Experimental Design 和 Expected Conclusions 展开，并避免把尚未完成的实现写成结果。
+由于你采取的是“无真实硬件/低仿真依赖”的路线，审稿人最核心的质疑一定会集中在：“你没有真机器人，你的空间智能怎么证明能指导具身行动？”、“你的伪真值（π³ + SigLIP）本身就有误差，你的系统怎么保证可靠性？”
+因此，项目叙事应重点回答上述质疑。以下是 Motivation、实验设计与预期结论的规划：
+
+🎯 核心研究动机 (Motivation)
+你的论文引言（Introduction）和摘要（Abstract）应当围绕以下三个层层递进的 “矛盾点（Gaps）” 来写：
+1. 矛盾点一：空间智能的“做题家”困境 vs. 物理世界的“持久信念”
+现状：现有的 3D 空间大模型（如 R3D, SpatialCLI）将空间理解简化为“一次性的单帧/单视频问答（VQA）”。它们在静态 Benchmark 上拿了高分，但无法在脑海中留下记忆。
+痛点：在真实的具身交互中，空间是长期、动态、存在遮挡的。智能体必须在上下文里维护一个持久的 “空间信念状态（Belief State）”。如果只靠每帧重复调用繁重的外部专家工具，不仅算力崩溃，更无法处理“杯子 5 分钟前在这里，现在不见了”的时空过期问题。
+2. 矛盾点二：高维连续表征的计算灾难 vs. 离散 Token 化的 AI 原生优势
+现状：现有的时空世界模型（如 Genie）试图把整帧图像（Frame-centric）压缩成视频 Token，或者维护高维的 Dense 3D 几何特征（如对象级高斯协方差）。
+痛点：图像级 Token 丢失了离散的“实体个体（Object-centric）”概念与厘米级的度量（Metric）精度；而高维连续协方差计算量巨大，且与大模型（LLM）天生的自回归文本/符号解码机制存在生硬的模态断层。
+我们的解法：人类和高级智能体对世界的记忆是符号化的。通过自监督学出 4-8 位长度的 物理语义 ID（SID） 配合几几何量化 Token，将整个 3D 世界压缩在 500 个 Token 的轻量上下文中。
+3. 核心驱动力（The Core Driving Force）：利用“不确定性”作为主动感知的燃料
+立论高点：在 Open-Set 真实世界中，由于视角、光照和远距离限制，任何视觉传感器（包括 π³ 和单目模型）给出的空间度量天然是不完美的（Imperfect Metrics）。
+创新的科学问题：一个真正的智能体不应该“盲目硬答”不确定性的空间问题，而是应该“知道自己不知道”。我们将空间记忆的度量和语义误差转化为离散 Token 自回归预测的信息熵/困惑度（Perplexity），并检验 Agent 是否能通过主动感知动作（如走近看、绕后看）降低空间 Token 的不确定性，从而形成“感知不确定 → 主动探索 → 空间信念收敛 → 更可靠行动”的可评估闭环。
+
+🧪 实验设计 (Experimental Design)
+为了在没有真实硬件的情况下支撑上述 Motivation，需要在公开的视频数据集（ADT, Ego4D）和虚拟沙盒（Minecraft / 3D 迷宫）上设计三组主实验（Main Experiments）和一组消融实验（Ablation Studies）。
+实验一：持久化空间记忆的主动自校准能力测试（Active Calibration Benchmark）
+实验环境：使用 Aria Digital Twin (ADT) 的室内第一视角全要素视频。
+具体做法：
+给模型输入一段人佩戴 AR 眼镜在房间内走动的视频（故意截断部分视角，制造遮挡或单目远距离模糊）。
+在测试集阶段，向大模型 Agent 发出度量质询：“厨房里的订书机距离微波炉多少厘米？它的体积有多大？”
+主动感知的闭环验证：此时，不鼓励模型在高不确定状态下硬答。模型检查当前订书机 SID/Geometry Token 的自回归熵，若远距离导致熵较高，应在测试环境的视频流中选择“快进到第 X 帧（当人走近订书机时）”或“切换到更近的视角通道”等主动选择动作。
+
+对比 Baseline：对比 R3D（在起始远距离单帧调用工具回答）和 Gemini-1.5-Pro / Qwen2-VL（输入全量视频帧回答）。
+评估指标：
+MAE (Mean Absolute Error)：大模型最终预测的 (X,Y,Z, S_x,S_y,S_z) 几何 Token，与 ADT 官方物理真值之间的绝对误差。
+Information Efficiency：模型达到相同精度所消耗的平均 Token 数量（检验 4-8 位 SID + 几何 Token 的压缩收益）。
+
+
+实验二：Open-Set 开放世界长尾语义持久化与对齐测试（Open-Vocabulary Relational Tracking）
+实验环境：使用 Ego4D (Forensics / MCQ 子集) 的真实厨房/工厂长视频（包含海量人类没定义过的异形、长尾工具）。
+具体做法：
+在视频中，某个长尾物体（如一个奇形怪状的工业扳手）在第 10 秒出现，在第 30 秒被箱子完全遮挡，在第 50 秒从另一个箱子后面重新出现。
+测试时向大模型提问文本 Prompt：“那个长尾的、带钩子的金属工具，现在在哪里？它被移动过吗？”
+
+对比 Baseline：对比基于传统 3D 场景图（3D Scene Graphs, 如 ConceptGraphs）和 2D 目标追踪模型（如 CoTracker 端到端追踪）。
+评估指标：
+Token Edit Distance：同一个未知物体在被遮挡前、遮挡中、重新出现后，Module 2 输出的 SID Token 串的编辑距离（评估自学出的物理语义 ID 在时空剧烈变换下的稳定性）。
+Text-to-SID Alignment Recall：输入陌生的人类文本描述，看系统能否定位到空间记忆缓冲区里对应的隐式自学 SID。
+
+
+实验三：虚拟 3D 沙盒环境中的具身动作闭环测试（Generative Active Agent in Virtual Sandbox）
+实验环境：使用 Minecraft（我的世界） 或 Unity 3D 虚拟物理迷宫。
+具体做法：
+将大模型 Agent 接入虚拟环境。环境中随机散落着各种方块或道具。
+利用前端将 Avatar 看到的画面实时打印为 [SID + Geometry] Token 送入大模型上下文。
+赋予大模型强化学习（PPO）训练出的 Action 词表（Move_Forward, Turn_Left, Interact, Examine_Closely）。
+任务目标：“在完全黑暗或有迷雾的环境中，找出带有特定物理属性的未知宝箱。”
+
+评估指标：
+Task Success Rate (SR)：规定步数内的寻宝成功率。
+Trajectory Efficiency：探索轨迹的冗余度（检验模型是否为了降低 Token 熵而进行“有目的的主动探寻”，而不是随机探索）。
+
+
+🔬 关键消融实验 (Ablation Studies) —— 拦截审稿人的必杀技
+Token 长度消融：对比 SID 长度为 2、4、8、16 时，空间信念的表达精度与 LLM 上下文计算复杂度的变化曲线，寻找合适的 Token 长度区间。
+语义锚定消融：在 Module 1 训练中移除 SigLIP 的 Contrastive Loss，对比下游任务文本 Prompt 的对齐性能，评估 SigLIP 跨模态锚定的贡献。
+几何重构消融：在第一阶段重构中，不用 π³ 几何点云图，只用普通的 2D 像素重构，对比大模型几何 Token 预测误差，评估显式几何 System 2 的度量校准价值。
+
+🔮 预期结论 (Expected Conclusions)
+如果实验按照设计跑通，论文可以支持以下四类结论；具体表述必须以最终指标为准：
+空间常识（Spatial Common Sense）：
+实验目标是检验：大模型在读取自回归更新的离散 Token 后，能否对物体的绝对距离、体积、朝向做出可量化判断；厘米级精度和误差阈值必须由 ADT/OXE/仿真评估数据支持。
+主动感知策略（Active Perception）：
+通过强化学习损失函数和环境反馈约束，评估大模型在面对“单视角不可解/高度遮挡”的模糊空间场景时，Perplexity（困惑度）是否能作为主动感知触发信号，并是否能提升‘走近、转头、调整视角’等探索指令的任务收益。
+Open-Set 泛化与语义鲁棒性（Robust Open-Vocabulary Tracking）：
+得益于 SigLIP 的局部语义注入，隐式学出的 4-8 位 SID 预期能提高长尾物体跟踪与文本检索能力；在长期跨帧遮挡（Occlusion Time > 30s）和剧烈运动模糊下，SID 前缀码稳定性需要用编辑距离和召回率量化验证。
+低算力与长时序优势（High Token-Efficiency）：
+相比于传统的长视频 Agent（动辄消耗数万个图像 Token 导致上下文膨胀），本系统目标是将 3D 世界状态维护开销控制在对象级结构化 Token 预算内。1 小时以上长视频空间推理的效率提升和任务成功率变化，需要通过正式基准统计。
+
+💡 结论边界
+这份 Motivation + 实验设计 + 预期结论应作为可检验研究路线，而不是已完成结论。没有真机器人时，必须通过公开数据集、虚拟环境、指标协议和失败案例审计来证明空间信念是否真的能支持具身决策。

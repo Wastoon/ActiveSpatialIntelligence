@@ -1,0 +1,17 @@
+torch
+torchvision
+numpy
+h5py
+opencv-python
+pillow
+tqdm
+wandb>=0.28.2
+protobuf>=6.31.1,<8.0.0
+PyYAML
+transformers
+safetensors
+huggingface_hub
+pytest
+tensorflow
+tensorflow-datasets
+plyfile

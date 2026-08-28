@@ -1,0 +1,29 @@
+frontend:
+  pretrained_weight_path: "checkpoints/stage1_adt_demo/gsbs_front_best.pth"
+  num_slots: 4
+  slot_dim: 64
+  sid_length: 4
+  codebook_size: 128
+  img_size: 64
+  coord_vocab_size: 100
+  min_bound: -5.0
+  max_bound: 5.0
+
+agent_brain:
+  base_llm_name: "weights/gpt2"
+
+ppo:
+  actor_lr: 1e-5
+  critic_lr: 5e-5
+  clip_ratio: 0.2
+  epochs: 1
+  behavior_clone_coef: 0.1
+
+active_perception:
+  uncertainty_threshold: 2.5
+
+reward:
+  task_success_reward: 10.0
+  high_entropy_action_penalty: -5.0
+  action_fail_penalty: -10.0
+  heavy_tool_call_penalty: -0.5
