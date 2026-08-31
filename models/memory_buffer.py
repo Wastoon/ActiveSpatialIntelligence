@@ -22,6 +22,10 @@ class SpatiotemporalMemoryBuffer(nn.Module):
         mask_threshold=0.5,
         relative_mask_threshold=0.5,
         min_points=10,
+        sid_cost_weight=0.35,
+        spatial_cost_weight=1.0,
+        size_cost_weight=0.25,
+        max_sid_distance=None,
     ):
         """
         Args:
@@ -38,6 +42,12 @@ class SpatiotemporalMemoryBuffer(nn.Module):
         self.mask_threshold = mask_threshold
         self.relative_mask_threshold = relative_mask_threshold
         self.min_points = min_points
+        self.sid_cost_weight = float(sid_cost_weight)
+        self.spatial_cost_weight = float(spatial_cost_weight)
+        self.size_cost_weight = float(size_cost_weight)
+        self.max_sid_distance = (
+            int(sid_match_threshold) if max_sid_distance is None else int(max_sid_distance)
+        )
         
         self.persistent_memory = {}
         self.id_counter = 0
@@ -66,11 +76,40 @@ class SpatiotemporalMemoryBuffer(nn.Module):
         return torch.atan2(mixed[..., 1], mixed[..., 0]).reshape_as(old_angle)
 
     def _match_score(self, cur_obj, mem_obj):
-        sid_dist = torch.sum(cur_obj['sid'] != mem_obj['sid']).item()
-        spatial_dist = torch.norm(cur_obj['center'] - mem_obj['pos_3d']).item()
-        if sid_dist > self.sid_match_threshold or spatial_dist > self.max_match_distance:
+        """Return a slot-order-independent association cost.
+
+        The source slot index is deliberately not part of this cost.  A
+        persistent object is associated using its metric state and SID, so a
+        permutation of Slot-Attention outputs cannot rename the object.
+        """
+        sid_dist = float(torch.sum(cur_obj['sid'] != mem_obj['sid']).item())
+        spatial_dist = float(torch.norm(cur_obj['center'] - mem_obj['pos_3d']).item())
+        size_scale = max(float(torch.linalg.vector_norm(mem_obj['size_3d']).item()), 1e-3)
+        size_dist = float(torch.linalg.vector_norm(cur_obj['size'] - mem_obj['size_3d']).item()) / size_scale
+        if sid_dist > self.max_sid_distance or spatial_dist > self.max_match_distance:
             return None
-        return sid_dist + spatial_dist / max(self.max_match_distance, 1e-6)
+        return (
+            self.sid_cost_weight * sid_dist / max(1, cur_obj['sid'].numel())
+            + self.spatial_cost_weight * spatial_dist / max(self.max_match_distance, 1e-6)
+            + self.size_cost_weight * size_dist
+        )
+
+    def _observation_residual(self, cur_obj, mem_obj):
+        """Return metric/SID residuals for association auditing."""
+        sid_distance = float(torch.sum(cur_obj['sid'] != mem_obj['sid']).item())
+        center_distance = float(torch.linalg.vector_norm(cur_obj['center'] - mem_obj['pos_3d']).item())
+        size_distance = float(torch.linalg.vector_norm(cur_obj['size'] - mem_obj['size_3d']).item())
+        return {
+            'sid_edit_distance': sid_distance / max(1, cur_obj['sid'].numel()),
+            'world_center_l2': center_distance,
+            'size_l2': size_distance,
+        }
+
+    def reset(self):
+        """Reset episode-local memory without changing model parameters."""
+        self.persistent_memory.clear()
+        self.id_counter = 0
+        self.frame_index = 0
 
     def _inverse_perspective_projection(self, mask, depth_map, cam_intrinsics, cam_pose):
         """反向透视投影"""
@@ -218,25 +257,35 @@ class SpatiotemporalMemoryBuffer(nn.Module):
                     'sid': single_sid,
                     'center': center,
                     'size': size,
-                    'angle_z': angle_z
+                    'angle_z': angle_z,
+                    'source_slot': s,
                 })
 
-        # 跨帧滤波
+        # 跨帧滤波。先建立全部候选边，再按全局最低代价分配；这样
+        # 当前 slot 的排列顺序不会决定 persistent object id。
         matched_keys = set()
-        for cur_obj in current_frame_objects:
-            matched_key = None
-            best_score = None
-            
+        candidate_edges = []
+        for cur_idx, cur_obj in enumerate(current_frame_objects):
             for mem_key, mem_obj in self.persistent_memory.items():
-                if mem_key in matched_keys:
-                    continue
                 score = self._match_score(cur_obj, mem_obj)
-                if score is not None and (best_score is None or score < best_score):
-                    best_score = score
-                    matched_key = mem_key
+                if score is not None:
+                    candidate_edges.append((score, cur_idx, mem_key))
+        candidate_edges.sort(key=lambda edge: edge[0])
+        assignments = {}
+        for score, cur_idx, mem_key in candidate_edges:
+            if cur_idx in assignments or mem_key in matched_keys:
+                continue
+            assignments[cur_idx] = (mem_key, score)
+            matched_keys.add(mem_key)
+
+        for cur_idx, cur_obj in enumerate(current_frame_objects):
+            assignment = assignments.get(cur_idx)
+            matched_key = assignment[0] if assignment is not None else None
+            best_score = assignment[1] if assignment is not None else None
             
             if matched_key is not None:
                 mem = self.persistent_memory[matched_key]
+                residual = self._observation_residual(cur_obj, mem)
                 alpha_filter = self.filter_alpha
                 mem['pos_3d'] = alpha_filter * mem['pos_3d'] + (1 - alpha_filter) * cur_obj['center']
                 mem['size_3d'] = alpha_filter * mem['size_3d'] + (1 - alpha_filter) * cur_obj['size']
@@ -247,7 +296,17 @@ class SpatiotemporalMemoryBuffer(nn.Module):
                 mem['last_seen_step'] = self.frame_index
                 mem['confidence'] = min(1.0, float(mem.get('confidence', 0.5)) + 0.1)
                 mem['status'] = 'active'
-                matched_keys.add(matched_key)
+                mem['lifecycle'] = 'confirmed' if mem['history_count'] >= 2 else 'candidate'
+                mem['last_association_cost'] = float(best_score)
+                mem['last_observation_residual'] = residual
+                mem['sid_stability'] = float(
+                    1.0 - residual['sid_edit_distance']
+                )
+                mem['world_geometry_stability'] = float(
+                    1.0 / (1.0 + residual['world_center_l2'])
+                )
+                # Audit only; never use source_slot for future association.
+                mem['last_source_slot'] = int(cur_obj.get('source_slot', -1))
             else:
                 new_key = f"obj_{self.id_counter}"
                 self.persistent_memory[new_key] = {
@@ -260,7 +319,13 @@ class SpatiotemporalMemoryBuffer(nn.Module):
                     'first_seen_step': self.frame_index,
                     'last_seen_step': self.frame_index,
                     'confidence': 0.6,
-                    'status': 'active'
+                    'status': 'active',
+                    'lifecycle': 'candidate',
+                    'last_association_cost': None,
+                    'last_source_slot': int(cur_obj.get('source_slot', -1)),
+                    'last_observation_residual': None,
+                    'sid_stability': 1.0,
+                    'world_geometry_stability': 1.0,
                 }
                 matched_keys.add(new_key)
                 self.id_counter += 1
@@ -295,11 +360,14 @@ class SpatiotemporalMemoryBuffer(nn.Module):
             size_str = f"sx_{size_tokens[0]} sy_{size_tokens[1]} sz_{size_tokens[2]}"
             angle_str = f"rot_z_{angle_token[0]}"
             status_str = obj_data.get('status', 'active')
+            lifecycle_str = obj_data.get('lifecycle', 'candidate')
             conf_token = int(round(float(obj_data.get('confidence', 0.0)) * (self.coord_vocab_size - 1)))
+            sid_stability = int(round(float(obj_data.get('sid_stability', 0.0)) * (self.coord_vocab_size - 1)))
+            geometry_stability = int(round(float(obj_data.get('world_geometry_stability', 0.0)) * (self.coord_vocab_size - 1)))
             
             # 加入了 rot 字段
             obj_protocol = (
-                f"<obj id='{obj_id}' status='{status_str}' conf='c_{conf_token}'> "
+                f"<obj id='{obj_id}' status='{status_str}' lifecycle='{lifecycle_str}' conf='c_{conf_token}' sid_stability='ss_{sid_stability}' geometry_stability='gs_{geometry_stability}'> "
                 f"<sid> {sid_str} </sid> <pos> {pos_str} </pos> "
                 f"<size> {size_str} </size> <rot> {angle_str} </rot> </obj>"
             )

@@ -11,11 +11,12 @@ data:
 
 # 2. 前端网络架构超参数
 model:
-  num_slots: 12                # 场景内并行竞争发现的实例物体上限
+  num_slots: 12                # 室内场景建议与 4/8 做容量消融
   slot_dim: 256                # 插槽向量的隐式特征通道维度
   sid_length: 6                # 🚀 自学习涌现的物理语义 ID 长度 (Token 数)
   codebook_size: 1024          # 每层残差量子化（RVQ）码本的词典尺寸
-  img_size: 64                 # 空间重构与点云分辨率宽高
+  img_size: 112                # 14 的整数倍；正式训练可用 224，64 仅作 smoke test
+  decoder_pixel_feature_dim: 0 # 0=纯 slot，768=SigLIP 局部上下文重建
 
 # 3. 训练与优化器策略
 training:
@@ -32,6 +33,14 @@ loss_weights:
   beta: 2.5                    # 🚀 π³ 3D空间几几何度量一致性损失系数 (最高加权，强迫度量校准)
   gamma: 1.5                   # SigLIP 开放世界跨模态文本语义锚定损失系数
   delta: 0.1                   # RVQ 码本稳定承诺约束损失系数
+  temporal_consistency_weight: 0.1 # sequence_length>1 时启用，使用 slot 集合匹配
+  cross_view_consistency_weight: 0.1 # world geometry + projected mask consistency
+  cross_view_temperature: 0.1      # slot 跨视角 soft matching temperature
+
+temporal:
+  sequence_length: 4
+  frame_stride: 1
+  index_all_frames: true
 
 # 5. 监控云端仪表盘
 logging:

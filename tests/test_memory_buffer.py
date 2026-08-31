@@ -48,6 +48,7 @@ def test_memory_buffer_geometry_projection_and_tokenization():
     assert "obj_0" in buffer_manager.persistent_memory
     assert buffer_manager.persistent_memory["obj_0"]["history_count"] == 1
     assert "status='active'" in memory_string_output
+    assert "lifecycle='candidate'" in memory_string_output
     
     print("System 2 geometry projection and memory update contract test passed.")
 
@@ -134,3 +135,52 @@ def test_memory_buffer_accepts_normalized_low_value_masks():
         cam_pose=pose,
     )
     assert "<obj id='obj_0'" in memory_string_output
+
+
+def test_memory_buffer_ids_do_not_depend_on_slot_order():
+    """A slot permutation must preserve persistent object identities."""
+    buffer_manager = SpatiotemporalMemoryBuffer(
+        coord_vocab_size=100, spatial_bounds=(-5.0, 5.0),
+        max_match_distance=1.0, sid_match_threshold=6,
+    )
+    depth = torch.ones(1, 32, 32) * 2.5
+    intrinsics = torch.tensor([[[32.0, 0.0, 16.0],
+                                [0.0, 32.0, 16.0],
+                                [0.0, 0.0, 1.0]]])
+    pose = torch.eye(4).unsqueeze(0)
+    masks = torch.zeros(1, 2, 1, 32, 32)
+    masks[0, 0, 0, 8:14, 8:14] = 1.0
+    masks[0, 1, 0, 18:24, 18:24] = 1.0
+    sid = torch.tensor([[[1, 2, 3, 4], [5, 6, 7, 8]]])
+    buffer_manager.update_buffer_and_extract_tokens(sid, masks, depth, intrinsics, pose)
+    first_positions = {k: v['pos_3d'].clone() for k, v in buffer_manager.persistent_memory.items()}
+    assert set(first_positions) == {'obj_0', 'obj_1'}
+
+    permuted_masks = masks[:, [1, 0]]
+    permuted_sid = sid[:, [1, 0]]
+    buffer_manager.update_buffer_and_extract_tokens(
+        permuted_sid, permuted_masks, depth, intrinsics, pose
+    )
+    assert all(v['history_count'] == 2 for v in buffer_manager.persistent_memory.values())
+    for key, old_position in first_positions.items():
+        assert torch.allclose(buffer_manager.persistent_memory[key]['pos_3d'], old_position)
+        assert buffer_manager.persistent_memory[key]['lifecycle'] == 'confirmed'
+
+
+def test_memory_buffer_records_sid_and_world_geometry_stability():
+    buffer_manager = SpatiotemporalMemoryBuffer(
+        coord_vocab_size=100, spatial_bounds=(-5.0, 5.0),
+        max_match_distance=1.0, sid_match_threshold=6,
+    )
+    masks = torch.zeros(1, 1, 1, 32, 32)
+    masks[0, 0, 0, 12:20, 12:20] = 1.0
+    sid = torch.tensor([[[1, 2, 3, 4]]])
+    depth = torch.ones(1, 32, 32) * 2.5
+    intrinsics = torch.tensor([[[32.0, 0.0, 16.0], [0.0, 32.0, 16.0], [0.0, 0.0, 1.0]]])
+    pose = torch.eye(4).unsqueeze(0)
+    buffer_manager.update_buffer_and_extract_tokens(sid, masks, depth, intrinsics, pose)
+    buffer_manager.update_buffer_and_extract_tokens(sid, masks, depth, intrinsics, pose)
+    obj = buffer_manager.persistent_memory['obj_0']
+    assert obj['sid_stability'] == pytest.approx(1.0)
+    assert obj['world_geometry_stability'] == pytest.approx(1.0)
+    assert obj['last_observation_residual']['sid_edit_distance'] == pytest.approx(0.0)

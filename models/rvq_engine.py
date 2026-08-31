@@ -18,6 +18,7 @@ class ResidualQuantizerEngine(nn.Module):
         target_h=64,
         target_w=64,
         slot_noise_std=0.0,
+        decoder_pixel_feature_dim=0,
     ):
         super().__init__()
         self.num_slots = num_slots
@@ -25,6 +26,12 @@ class ResidualQuantizerEngine(nn.Module):
         self.sid_length = sid_length
         self.codebook_size = codebook_size
         self.slot_noise_std = float(slot_noise_std)
+        self.decoder_pixel_feature_dim = int(decoder_pixel_feature_dim)
+        if self.decoder_pixel_feature_dim not in (0, 3, 768):
+            raise ValueError(
+                "decoder_pixel_feature_dim must be one of 0, 3, or 768, got "
+                f"{self.decoder_pixel_feature_dim}"
+            )
         if self.slot_noise_std < 0:
             raise ValueError("slot_noise_std must be >= 0")
 
@@ -52,11 +59,12 @@ class ResidualQuantizerEngine(nn.Module):
         
         self.spatial_decoder = SpatialBroadcastDecoder(
             slot_dim=slot_dim, target_h=target_h, target_w=target_w,
+            pixel_feature_dim=self.decoder_pixel_feature_dim,
         )
 
     def forward(
         self, rgb_img, pi3_depth, pi3_normal, siglip_features,
-        temperature=1.0, quantization_strength=1.0,
+        temperature=1.0, quantization_strength=1.0, slots_init=None,
     ):
         if temperature <= 0:
             raise ValueError(f"temperature must be > 0, got {temperature}")
@@ -99,8 +107,16 @@ class ResidualQuantizerEngine(nn.Module):
             noise = torch.randn_like(self.slots_mu) * slots_sigma * self.slot_noise_std
         else:
             noise = torch.zeros_like(self.slots_mu)
-        slots = self.slots_mu + noise
-        slots = slots.repeat(B, 1, 1)
+        if slots_init is None:
+            slots = self.slots_mu + noise
+            slots = slots.repeat(B, 1, 1)
+        else:
+            if slots_init.shape != (B, self.num_slots, self.slot_dim):
+                raise ValueError(
+                    "slots_init must be [B,num_slots,slot_dim], got "
+                    f"{tuple(slots_init.shape)}"
+                )
+            slots = slots_init
         object_slots, slot_attention = self.slot_attention(
             projected_feats, slots, return_attention=True
         )
@@ -158,8 +174,14 @@ class ResidualQuantizerEngine(nn.Module):
         sid_tokens = torch.stack(sid_tokens, dim=-1)
         
         decoder_slots = object_slots + quantization_strength * (quantized_slots - object_slots)
+        if self.decoder_pixel_feature_dim == 3:
+            decoder_pixel_features = rgb_img
+        elif self.decoder_pixel_feature_dim == 768:
+            decoder_pixel_features = siglip_features
+        else:
+            decoder_pixel_features = None
         recon_rgb, decoder_mask_logits, recon_pi3_depth, recon_pi3_normal = self.spatial_decoder(
-            decoder_slots
+            decoder_slots, pixel_features=decoder_pixel_features
         )
         # Use the encoder's actual competition map for fusion. The decoder
         # mask remains available for diagnostics, but an independent mask head
@@ -180,3 +202,43 @@ class ResidualQuantizerEngine(nn.Module):
             "recon_pi3_normal": recon_pi3_normal,
             "commitment_loss": commitment_loss
         }
+
+    def forward_sequence(
+        self, rgb_img, pi3_depth, pi3_normal, siglip_features,
+        temperature=1.0, quantization_strength=1.0, reset_on_first=None,
+    ):
+        """Process [B,T,...] in temporal order while carrying slot state.
+
+        Slot Attention remains permutation-equivariant in principle, but using
+        the previous frame's slot vectors as initialization gives the model a
+        concrete route to maintain identity across short windows.
+        """
+        if rgb_img.dim() != 5:
+            raise ValueError(f"rgb_img must be [B,T,C,H,W], got {tuple(rgb_img.shape)}")
+        if pi3_depth.dim() != 5 or pi3_normal.dim() != 5 or siglip_features.dim() != 5:
+            raise ValueError("sequence depth, normal, and SigLIP inputs must be 5D")
+        B, T = rgb_img.shape[:2]
+        slots = self.slots_mu.expand(B, -1, -1)
+        outputs_by_time = []
+        for t in range(T):
+            if reset_on_first is not None and t > 0:
+                reset = reset_on_first[:, t].bool().view(B, 1, 1)
+                slots = torch.where(reset, self.slots_mu.expand(B, -1, -1), slots)
+            frame = self.forward(
+                rgb_img[:, t], pi3_depth[:, t], pi3_normal[:, t],
+                siglip_features[:, t], temperature=temperature,
+                quantization_strength=quantization_strength, slots_init=slots,
+            )
+            outputs_by_time.append(frame)
+            slots = frame["object_slots"]
+        sequence_outputs = {}
+        for key in outputs_by_time[0]:
+            value = outputs_by_time[0][key]
+            if torch.is_tensor(value) and value.dim() > 0 and value.shape[0] == B:
+                sequence_outputs[key] = torch.stack([item[key] for item in outputs_by_time], dim=1)
+            else:
+                sequence_outputs[key] = value
+        sequence_outputs["commitment_loss"] = torch.stack(
+            [item["commitment_loss"] for item in outputs_by_time]
+        ).mean()
+        return sequence_outputs

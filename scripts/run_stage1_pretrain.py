@@ -39,6 +39,11 @@ if ROOT_DIR not in sys.path:
 # 导入我们已经优雅拆分出的系统核心组件
 from models.rvq_engine import ResidualQuantizerEngine
 from losses.spatial_losses import compute_gsbs_total_loss
+from losses.spatial_losses import (
+    temporal_slot_set_consistency,
+    cross_view_spatial_consistency,
+    sid_cross_view_edit_distance,
+)
 from data_pipeline.dataset import EmbodiedSpatialDataset
 
 def parse_args():
@@ -49,7 +54,7 @@ def parse_args():
     parser.add_argument("--save_dir", type=str, default="checkpoints/stage1", help="权重保存根目录")
     
     # 网络架构超参数
-    parser.add_argument("--num_slots", type=int, default=10, help="吸附实体插槽 Slot 的总数量")
+    parser.add_argument("--num_slots", type=int, default=12, help="吸附实体插槽 Slot 的总数量；室内场景建议做 4/8/12 消融")
     parser.add_argument("--slot_dim", type=int, default=256, help="Slot 向量的通道维度")
     parser.add_argument("--sid_length", type=int, default=6, help="自学习离散 SID 的 Token 串长度 (推荐 4-8)")
     parser.add_argument("--codebook_size", type=int, default=1024, help="RVQ 码本向量字典尺寸")
@@ -60,6 +65,10 @@ def parse_args():
     parser.add_argument("--slot_diversity_weight", type=float, default=0.1, help="slot 向量去同质化正则权重")
     parser.add_argument("--mask_balance_weight", type=float, default=0.5, help="slot 总覆盖率均衡约束权重")
     parser.add_argument("--slot_reconstruction_weight", type=float, default=0.25, help="每个 slot 对其负责像素的重建约束权重")
+    parser.add_argument("--temporal_consistency_weight", type=float, default=0.1, help="连续帧 slot 集合一致性损失权重；sequence_length=1 时不生效")
+    parser.add_argument("--cross_view_consistency_weight", type=float, default=0.1, help="跨视角 world geometry/projected-mask consistency 权重")
+    parser.add_argument("--cross_view_temperature", type=float, default=0.1, help="跨视角 slot soft assignment temperature")
+    parser.add_argument("--decoder_pixel_feature_dim", type=int, default=0, choices=(0, 3, 768), help="decoder 局部上下文通道：0=关闭，3=RGB，768=SigLIP；默认关闭以保持 slot 重建的因果性")
     parser.add_argument("--quantization_warmup_epochs", type=int, default=10, help="先用连续 slot 训练、再逐步接入 RVQ 的 epoch 数")
 
     # 训练策略超参数
@@ -97,6 +106,7 @@ def flatten_temporal_batch(batch_data):
         return batch_data
 
     bsz, seq_len = rgb.shape[:2]
+    batch_data["_temporal_shape"] = (bsz, seq_len)
     for key in ("rgb", "depth", "normal"):
         value = batch_data["frames"][key]
         batch_data["frames"][key] = value.reshape(bsz * seq_len, *value.shape[2:])
@@ -108,14 +118,38 @@ def flatten_temporal_batch(batch_data):
     return batch_data
 
 def move_batch_to_device(batch_data, device):
-    batch_data = flatten_temporal_batch(batch_data)
     batch_data["frames"]["rgb"] = batch_data["frames"]["rgb"].to(device, non_blocking=True)
     batch_data["frames"]["depth"] = batch_data["frames"]["depth"].to(device, non_blocking=True)
     batch_data["frames"]["normal"] = batch_data["frames"]["normal"].to(device, non_blocking=True)
     if "depth_valid_mask" in batch_data["frames"]:
         batch_data["frames"]["depth_valid_mask"] = batch_data["frames"]["depth_valid_mask"].to(device, non_blocking=True)
     batch_data["siglip_features"] = batch_data["siglip_features"].to(device, non_blocking=True)
+    for key in ("is_first", "is_last", "is_terminal"):
+        if key in batch_data and torch.is_tensor(batch_data[key]):
+            batch_data[key] = batch_data[key].to(device, non_blocking=True)
+    for key in ("cam_pose", "camera_pose_world", "ego_motion", "cam_intrinsics"):
+        if key in batch_data and torch.is_tensor(batch_data[key]):
+            batch_data[key] = batch_data[key].to(device, non_blocking=True)
     return batch_data
+
+def _prepare_sequence_batch(batch_data):
+    rgb = batch_data["frames"]["rgb"]
+    if rgb.dim() != 5:
+        return None
+    return {
+        "rgb": rgb,
+        "depth": batch_data["frames"]["depth"],
+        "normal": batch_data["frames"]["normal"],
+        "siglip": batch_data["siglip_features"],
+        "is_first": batch_data.get("is_first"),
+        "cam_intrinsics": batch_data.get("cam_intrinsics"),
+        "cam_pose": batch_data.get("camera_pose_world", batch_data.get("cam_pose")),
+    }
+
+def _temporal_consistency_metric(outputs, batch_data):
+    if outputs["object_slots"].dim() != 4:
+        return outputs["object_slots"].new_zeros(())
+    return temporal_slot_set_consistency(outputs["object_slots"])
 
 def wandb_is_active():
     return wandb is not None and getattr(wandb, "run", None) is not None
@@ -142,6 +176,30 @@ def fuse_slot_reconstructions(outputs, recon_masks):
     fused_normal = (outputs["recon_pi3_normal"].detach() * masks).sum(dim=1)
     return fused_rgb, fused_depth, fused_normal
 
+
+def _rgb_frequency_metrics(pred, target):
+    pred = pred.detach().float().clamp(0.0, 1.0)
+    target = target.detach().float().clamp(0.0, 1.0)
+    channels = pred.shape[1]
+    lap = pred.new_tensor([[0.0, 1.0, 0.0], [1.0, -4.0, 1.0], [0.0, 1.0, 0.0]])
+    sx = pred.new_tensor([[-1.0, 0.0, 1.0], [-2.0, 0.0, 2.0], [-1.0, 0.0, 1.0]])
+    sy = sx.transpose(0, 1)
+    def grouped(kernel):
+        return kernel.view(1, 1, 3, 3).repeat(channels, 1, 1, 1)
+    pred_lap = F.conv2d(pred, grouped(lap), padding=1, groups=channels)
+    target_lap = F.conv2d(target, grouped(lap), padding=1, groups=channels)
+    pred_x = F.conv2d(pred, grouped(sx), padding=1, groups=channels)
+    target_x = F.conv2d(target, grouped(sx), padding=1, groups=channels)
+    pred_y = F.conv2d(pred, grouped(sy), padding=1, groups=channels)
+    target_y = F.conv2d(target, grouped(sy), padding=1, groups=channels)
+    mse = F.mse_loss(pred, target).clamp_min(1e-12)
+    return {
+        "rgb_mse": mse.item(),
+        "rgb_psnr": (-10.0 * torch.log10(mse)).item(),
+        "rgb_high_frequency_l1": F.l1_loss(pred_lap, target_lap).item(),
+        "rgb_gradient_l1": (F.l1_loss(pred_x, target_x) + F.l1_loss(pred_y, target_y)).mul(0.5).item(),
+    }
+
 def compute_reconstruction_metrics(outputs, batch_data, loss_dict, codebook_size):
     recon_rgb, recon_depth, recon_normal = fuse_slot_reconstructions(outputs, loss_dict["recon_masks"])
     gt_rgb = batch_data["frames"]["rgb"].detach()
@@ -153,8 +211,11 @@ def compute_reconstruction_metrics(outputs, batch_data, loss_dict, codebook_size
     masks = loss_dict["recon_masks"].detach().clamp_min(1e-8)
     sid_tokens = outputs["sid_tokens"].detach()
     layer_usages = []
+    sid_layer_unique = []
     for layer_idx in range(sid_tokens.shape[-1]):
-        layer_usages.append(float(torch.unique(sid_tokens[..., layer_idx]).numel()) / float(max(1, codebook_size)))
+        unique_count = int(torch.unique(sid_tokens[..., layer_idx]).numel())
+        sid_layer_unique.append(unique_count)
+        layer_usages.append(float(unique_count) / float(max(1, codebook_size)))
     mask_count = masks.shape[1]
     mask_entropy = 0.0
     if mask_count > 1:
@@ -172,6 +233,10 @@ def compute_reconstruction_metrics(outputs, batch_data, loss_dict, codebook_size
         "recon_normal_norm": F.normalize(recon_normal, dim=1, eps=1e-6).norm(dim=1).mean().item(),
         "mask_sum_error": (masks.sum(dim=1) - 1.0).abs().mean().item(),
     }
+    metrics.update(_rgb_frequency_metrics(recon_rgb, gt_rgb))
+    for layer_idx, unique_count in enumerate(sid_layer_unique):
+        metrics[f"sid_layer_{layer_idx}_unique"] = float(unique_count)
+        metrics[f"sid_layer_{layer_idx}_usage_fraction"] = float(unique_count) / float(max(1, codebook_size))
     # These diagnostics distinguish genuine spatial assignment from a loss
     # solution in which all slots emit the same global image.  A useful slot
     # normally has non-zero coverage and spatial variance; near-zero variance
@@ -180,6 +245,16 @@ def compute_reconstruction_metrics(outputs, batch_data, loss_dict, codebook_size
         slot_mask = masks[:, slot_idx]
         metrics[f"slot_{slot_idx}_coverage"] = slot_mask.mean().item()
         metrics[f"slot_{slot_idx}_spatial_std"] = slot_mask.flatten(1).std(dim=1).mean().item()
+    if mask_count > 1:
+        flattened_masks = masks.flatten(2)
+        left = flattened_masks.unsqueeze(2)
+        right = flattened_masks.unsqueeze(1)
+        intersection = torch.minimum(left, right).sum(dim=-1)
+        union = torch.maximum(left, right).sum(dim=-1).clamp_min(1e-8)
+        overlap = intersection / union
+        off_diagonal = ~torch.eye(mask_count, device=masks.device, dtype=torch.bool)
+        metrics["slot_pairwise_mask_overlap"] = overlap[:, off_diagonal].mean().item()
+        metrics["slot_pairwise_mask_overlap_max"] = overlap[:, off_diagonal].amax(dim=-1).mean().item()
     if mask_count > 1 and "quantized_slots" in outputs:
         slot_vectors = F.normalize(outputs["quantized_slots"].detach(), dim=-1, eps=1e-6)
         gram = torch.matmul(slot_vectors, slot_vectors.transpose(1, 2))
@@ -362,16 +437,58 @@ def forward_and_loss(model, batch_data, args):
         quantization_strength = min(1.0, float(epoch) / float(args.quantization_warmup_epochs))
     else:
         quantization_strength = 1.0
-    outputs = model(
-        rgb_img=batch_data["frames"]["rgb"],
-        pi3_depth=batch_data["frames"]["depth"],
-        pi3_normal=batch_data["frames"]["normal"],
-        siglip_features=batch_data["siglip_features"],
-        quantization_strength=quantization_strength,
-    )
+    sequence_batch = _prepare_sequence_batch(batch_data)
+    if sequence_batch is not None:
+        outputs = model.forward_sequence(
+            sequence_batch["rgb"], sequence_batch["depth"],
+            sequence_batch["normal"], sequence_batch["siglip"],
+            quantization_strength=quantization_strength,
+            reset_on_first=sequence_batch["is_first"] if sequence_batch["is_first"] is not None else None,
+        )
+        # Compute the existing reconstruction objective frame-wise while
+        # retaining sequence outputs for temporal consistency.
+        bsz, seq_len = sequence_batch["rgb"].shape[:2]
+        # Keep the original batch object frame-wise for the existing logging
+        # and reconstruction metric contracts after the temporal forward has
+        # finished. The temporal loss has already been computed above.
+        flatten_temporal_batch(batch_data)
+        flat_batch = batch_data
+        temporal_loss = _temporal_consistency_metric(outputs, batch_data)
+        cross_view = None
+        if sequence_batch["cam_intrinsics"] is not None and sequence_batch["cam_pose"] is not None:
+            cross_view = cross_view_spatial_consistency(
+                outputs["object_slots"], outputs["recon_masks"],
+                sequence_batch["depth"], sequence_batch["cam_intrinsics"],
+                sequence_batch["cam_pose"], temperature=args.cross_view_temperature,
+            )
+        else:
+            zero = outputs["object_slots"].sum() * 0.0
+            cross_view = {"total": zero, "world_geometry": zero, "projected_mask": zero, "slot_assignment": zero}
+        sid_edit = sid_cross_view_edit_distance(outputs["sid_tokens"])
+        flat_outputs = {}
+        for key, value in outputs.items():
+            if torch.is_tensor(value) and value.dim() > 0 and value.shape[:2] == (bsz, seq_len):
+                flat_outputs[key] = value.reshape(bsz * seq_len, *value.shape[2:])
+            else:
+                flat_outputs[key] = value
+        frame_outputs = flat_outputs
+    else:
+        frame_outputs = model(
+            rgb_img=batch_data["frames"]["rgb"],
+            pi3_depth=batch_data["frames"]["depth"],
+            pi3_normal=batch_data["frames"]["normal"],
+            siglip_features=batch_data["siglip_features"],
+            quantization_strength=quantization_strength,
+        )
+        outputs = frame_outputs
+        flat_batch = batch_data
+        temporal_loss = outputs["object_slots"].new_zeros(())
+        zero = outputs["object_slots"].sum() * 0.0
+        cross_view = {"total": zero, "world_geometry": zero, "projected_mask": zero, "slot_assignment": zero}
+        sid_edit = zero
     loss_dict = compute_gsbs_total_loss(
-        model_outputs=outputs,
-        batch_data=batch_data,
+        model_outputs=frame_outputs,
+        batch_data=flat_batch,
         alpha=args.alpha, beta=args.beta, gamma=args.gamma, delta=args.delta,
         mask_entropy_weight=args.mask_entropy_weight,
         mask_tv_weight=args.mask_tv_weight,
@@ -379,7 +496,21 @@ def forward_and_loss(model, batch_data, args):
         mask_balance_weight=args.mask_balance_weight,
         slot_reconstruction_weight=args.slot_reconstruction_weight,
     )
-    return outputs, loss_dict
+    loss_dict["temporal_consistency"] = temporal_loss
+    loss_dict["cross_view_consistency"] = cross_view["total"]
+    loss_dict["cross_view_world_geometry"] = cross_view["world_geometry"]
+    loss_dict["cross_view_projected_mask"] = cross_view["projected_mask"]
+    loss_dict["cross_view_assignment_entropy"] = cross_view["slot_assignment"]
+    loss_dict["sid_cross_view_edit_distance"] = sid_edit
+    loss_dict["total_loss"] = (
+        loss_dict["total_loss"]
+        + args.temporal_consistency_weight * temporal_loss
+        + args.cross_view_consistency_weight * cross_view["total"]
+    )
+    # Logging and the existing reconstruction metrics operate frame-wise.
+    # The temporal forward and consistency loss above still use the unflattened
+    # sequence, but the public return remains the established frame contract.
+    return frame_outputs, loss_dict
 
 def train_one_epoch(model, dataloader, optimizer, device, args, epoch):
     model.train()
@@ -411,6 +542,7 @@ def train_one_epoch(model, dataloader, optimizer, device, args, epoch):
         progress_bar.set_postfix({"Total_Loss": f"{current_loss:.4f}"})
         scalar_losses = collect_scalar_losses(loss_dict)
         recon_metrics = compute_reconstruction_metrics(outputs, batch_data, loss_dict, args.codebook_size)
+        recon_metrics["temporal_consistency"] = float(loss_dict["temporal_consistency"].detach())
         for key, value in {**scalar_losses, **recon_metrics}.items():
             metric_sums[key] = metric_sums.get(key, 0.0) + float(value)
         
@@ -442,6 +574,7 @@ def validate_one_epoch(model, dataloader, device, args, epoch, step):
         outputs, loss_dict = forward_and_loss(model, batch_data, args)
         scalar_losses = collect_scalar_losses(loss_dict)
         recon_metrics = compute_reconstruction_metrics(outputs, batch_data, loss_dict, args.codebook_size)
+        recon_metrics["temporal_consistency"] = float(loss_dict["temporal_consistency"].detach())
         current_loss = scalar_losses.get("total_loss", float("nan"))
         progress_bar.set_postfix({"Total_Loss": f"{current_loss:.4f}"})
 
@@ -541,6 +674,8 @@ def validate_args(args):
         raise ValueError("--log_media_samples must be >= 0")
     if args.img_size < 8:
         raise ValueError("--img_size must be >= 8")
+    if args.num_slots < 1:
+        raise ValueError("--num_slots must be >= 1")
     if args.slot_noise_std < 0:
         raise ValueError("--slot_noise_std must be >= 0")
     if args.mask_entropy_weight < 0 or args.mask_tv_weight < 0:
@@ -551,6 +686,8 @@ def validate_args(args):
         raise ValueError("mask balance and slot reconstruction weights must be >= 0")
     if args.quantization_warmup_epochs < 0:
         raise ValueError("--quantization_warmup_epochs must be >= 0")
+    if args.temporal_consistency_weight < 0:
+        raise ValueError("--temporal_consistency_weight must be >= 0")
 
 def main():
     args = parse_args()
@@ -589,6 +726,7 @@ def main():
         target_h=args.img_size,
         target_w=args.img_size,
         slot_noise_std=args.slot_noise_std,
+        decoder_pixel_feature_dim=args.decoder_pixel_feature_dim,
     ).to(device)
     
     # 4. 配置稳健的具身基础优化器

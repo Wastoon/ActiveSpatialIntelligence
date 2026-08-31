@@ -1,5 +1,6 @@
 import argparse
 import csv
+import gc
 import json
 import os
 from pathlib import Path
@@ -44,7 +45,7 @@ def parse_args():
     parser.add_argument("--raw_dir", type=str, required=True, help="Path to raw ADT dataset")
     parser.add_argument("--out_dir", type=str, required=True, help="Output directory for HDF5 files")
     parser.add_argument("--max_sequences", type=int, default=None, help="Limit number of ADT sequences")
-    parser.add_argument("--max_frames", type=int, default=128, help="Maximum RGB frames per sequence")
+    parser.add_argument("--max_frames", type=int, default=None, help="Maximum RGB frames per sequence; default keeps all frames")
     parser.add_argument("--frame_stride", type=int, default=1, help="Frame stride when reading VRS or exported images")
     parser.add_argument("--target_size", type=int, default=224, help="Square RGB size used by Pi3/SigLIP")
     parser.add_argument("--stream_label", type=str, default="camera-rgb", help="Project Aria VRS stream label")
@@ -78,6 +79,10 @@ def parse_args():
         help="Raw-image sampling interval used to transform fisheye bbox boundaries",
     )
     parser.add_argument("--skip_existing", action="store_true", help="Skip output files that already exist")
+    parser.add_argument(
+        "--feature_batch_size", type=int, default=4,
+        help="Number of frames per Pi3/SigLIP inference chunk for long ADT sequences",
+    )
     parser.add_argument("--dry_run_schema", action="store_true", help="Inspect sequence files and GT counts without extracting features")
     parser.add_argument(
         "--skip_learned_features",
@@ -110,6 +115,24 @@ def _validate_target_size(target_size):
             f"target_size={target_size} is incompatible with Pi3/DINO patch size 14. "
             "Use a multiple of 14, e.g. 70, 140, or 224."
         )
+
+
+def _is_complete_h5(path):
+    """Return whether an ADT output has the complete training/evaluation schema."""
+    required = {
+        "frames/rgb", "frames/depth", "frames/normal",
+        "frames/point_cloud", "frames/depth_valid_mask",
+        "camera_pose_world", "cam_intrinsics", "siglip_features",
+        "gt_instances_evaluation_only/3d_bboxes",
+        "gt_instances_evaluation_only/2d_bboxes_rectified_xyxy_visibility",
+    }
+    try:
+        with h5py.File(path, "r") as handle:
+            return all(key in handle for key in required) and bool(
+                handle.attrs.get("canonical_undistort_applied", False)
+            )
+    except (OSError, ValueError):
+        return False
 
 
 def _sequence_dirs(raw_dir):
@@ -1299,6 +1322,8 @@ def process_adt():
     注意：由于 ADT 数据需要签署协议并通过 projectaria_tools 访问，本脚本假设您已将提取出的序列帧和位姿文件存放在 raw_dir 下。
     """
     args = parse_args()
+    if args.feature_batch_size < 1:
+        raise ValueError("feature_batch_size must be >= 1")
     if not args.dry_run_schema:
         _validate_target_size(args.target_size)
     os.makedirs(args.out_dir, exist_ok=True)
@@ -1317,7 +1342,8 @@ def process_adt():
 
     for seq_path in tqdm(sequences, desc="Processing ADT Sequences"):
         h5_path = Path(args.out_dir) / f"adt_{seq_path.name}.h5"
-        if args.skip_existing and h5_path.exists():
+        partial_h5_path = h5_path.with_suffix(".partial.h5")
+        if args.skip_existing and h5_path.exists() and _is_complete_h5(h5_path):
             continue
         
         metadata = _load_json(seq_path / "metadata.json")
@@ -1364,15 +1390,55 @@ def process_adt():
 
         T = rgb_np.shape[0]
         if not args.skip_learned_features:
-            frames = torch.from_numpy(rgb_np).unsqueeze(0)
-            frames = frames.to(device)
-            # 2. Learned Pi3 geometry, optionally overridden by official ADT depth.
-            depth, normal, pose_pred, point_cloud, _world_point_cloud, intrinsics = pi3.extract_geometry(frames)
+            # Long ADT sequences contain thousands of frames.  Keep only one
+            # inference chunk on the device at a time; the old implementation
+            # materialized all Pi3 outputs and all SigLIP features together.
+            depth_np = normal_np = point_cloud_np = pi3_intrinsics_np = siglip_features = None
+            for chunk_start in range(0, T, args.feature_batch_size):
+                chunk_end = min(T, chunk_start + args.feature_batch_size)
+                print(
+                    f"[ADT features] {seq_path.name}: frames {chunk_start}:{chunk_end}/{T} "
+                    f"(Pi3 window={args.feature_batch_size})",
+                    flush=True,
+                )
+                frames_chunk = torch.from_numpy(rgb_np[chunk_start:chunk_end]).unsqueeze(0).to(device)
+                depth_chunk, normal_chunk, _pose_chunk, point_cloud_chunk, _world_chunk, intr_chunk = pi3.extract_geometry(
+                    frames_chunk, max_frames=args.feature_batch_size
+                )
+                siglip_chunk = siglip.extract_dense_features(frames_chunk[0]).cpu().numpy()
+                depth_chunk = depth_chunk[0].cpu().numpy()
+                normal_chunk = normal_chunk[0].cpu().numpy()
+                point_cloud_chunk = point_cloud_chunk[0].cpu().numpy()
+                intr_chunk = intr_chunk[0].cpu().numpy()
+                if depth_np is None:
+                    depth_np = np.empty((T, *depth_chunk.shape[1:]), dtype=np.float32)
+                    normal_np = np.empty((T, *normal_chunk.shape[1:]), dtype=np.float32)
+                    point_cloud_np = np.empty((T, *point_cloud_chunk.shape[1:]), dtype=np.float32)
+                    pi3_intrinsics_np = np.empty((T, *intr_chunk.shape[1:]), dtype=np.float32)
+                    siglip_features = np.empty((T, *siglip_chunk.shape[1:]), dtype=np.float32)
+                depth_np[chunk_start:chunk_end] = depth_chunk
+                normal_np[chunk_start:chunk_end] = normal_chunk
+                point_cloud_np[chunk_start:chunk_end] = point_cloud_chunk
+                pi3_intrinsics_np[chunk_start:chunk_end] = intr_chunk
+                siglip_features[chunk_start:chunk_end] = siglip_chunk
+                del frames_chunk, depth_chunk, normal_chunk, point_cloud_chunk, intr_chunk, siglip_chunk
+                gc.collect()
+                if device == "cuda":
+                    torch.cuda.empty_cache()
+                else:
+                    # PyTorch's CPU allocator can retain large freed blocks
+                    # across hundreds of Pi3 calls.  Trim libc when available
+                    # so long ADT episodes do not accumulate allocator peaks.
+                    try:
+                        import ctypes
+                        ctypes.CDLL("libc.so.6").malloc_trim(0)
+                    except (OSError, AttributeError):
+                        pass
             depth_source = "pi3"
             depth_alignment = {"valid": np.ones((T,), dtype=np.bool_), "delta_ns": np.full((T,), -1, dtype=np.int64), "method": "pi3_same_rgb_input"}
             if official_adt is not None:
                 official_depth = official_adt["depth"] * 0.001
-                depth = torch.from_numpy(official_depth).unsqueeze(0).to(device)
+                depth_np = official_depth
                 depth_source = "adt_provider:official_fisheye624_rectified_millimeters_to_meters"
                 depth_alignment = {
                     "valid": official_adt["depth_valid"],
@@ -1382,14 +1448,8 @@ def process_adt():
             elif args.prefer_adt_depth:
                 adt_depth, depth_source_candidate, depth_alignment = _load_adt_depth(seq_path, args, frame_timestamps, return_details=True)
                 if adt_depth is not None and adt_depth.shape[0] == T:
-                    depth = torch.from_numpy(adt_depth).unsqueeze(0).to(device)
+                    depth_np = adt_depth
                     depth_source = depth_source_candidate
-            depth_np = depth.squeeze(0).cpu().numpy()
-            normal_np = normal.squeeze(0).cpu().numpy()
-            point_cloud_np = point_cloud.squeeze(0).cpu().numpy()
-            pi3_intrinsics_np = intrinsics.squeeze(0).cpu().numpy()
-            flat_frames = frames.view(T, 3, args.target_size, args.target_size)
-            siglip_features = siglip.extract_dense_features(flat_frames).cpu().numpy()
             normal_source = "pi3"
             point_cloud_source = "pi3"
             siglip_source = "siglip2"
@@ -1458,8 +1518,12 @@ def process_adt():
             device_camera_pose = np.eye(4, dtype=np.float32)
         camera_pose_world = np.matmul(ego_motion_gt, device_camera_pose[None, ...])
         
-        # 4. 写入 HDF5 字典 Schema
-        with h5py.File(h5_path, "w") as f:
+        # 4. 写入 HDF5 字典 Schema.  Commit only after every dataset and
+        # optional debug artifact has succeeded; interrupted jobs therefore
+        # leave an explicit .partial.h5 instead of a misleading final file.
+        if partial_h5_path.exists():
+            partial_h5_path.unlink()
+        with h5py.File(partial_h5_path, "w") as f:
             f.attrs["episode_id"] = f"adt_{seq_path.name}"
             f.attrs["source_dataset"] = "ADT"
             f.attrs["source_sequence"] = seq_path.name
@@ -1508,6 +1572,9 @@ def process_adt():
             f.attrs["original_width"] = int(original_hw[1])
             f.attrs["processed_height"] = int(args.target_size)
             f.attrs["processed_width"] = int(args.target_size)
+            f.attrs["frame_stride"] = int(args.frame_stride)
+            f.attrs["feature_batch_size"] = int(args.feature_batch_size)
+            f.attrs["sampled_frame_count"] = int(T)
             
             frames_grp = f.create_group("frames")
             frames_grp.create_dataset("rgb", data=rgb_np, compression="gzip")
@@ -1554,7 +1621,7 @@ def process_adt():
                 cam_intrinsics, ego_motion_gt, camera_pose_world,
                 frame_timestamps, depth_valid_mask, args.debug_max_frames,
             )
-            
+        os.replace(partial_h5_path, h5_path)
         print(f"Saved {h5_path}")
 
 if __name__ == "__main__":

@@ -51,3 +51,18 @@ def test_rvq_engine_range_determinism_and_temperature_checks():
     assert torch.allclose(first["recon_pi3_normal"].norm(dim=2), torch.ones(1, 2, 16, 16), atol=1e-4)
     with pytest.raises(ValueError):
         model(*batch, temperature=0.0)
+
+
+def test_rvq_engine_sequence_carries_slots():
+    model = ResidualQuantizerEngine(
+        num_slots=3, slot_dim=16, sid_length=2, codebook_size=8,
+        target_h=16, target_w=16, decoder_pixel_feature_dim=0,
+    )
+    rgb = torch.rand(1, 2, 3, 16, 16)
+    depth = torch.rand(1, 2, 3, 16, 16)
+    normal = torch.rand(1, 2, 3, 16, 16)
+    siglip = torch.rand(1, 2, 768, 16, 16)
+    outputs = model.forward_sequence(rgb, depth, normal, siglip)
+    assert outputs["object_slots"].shape == (1, 2, 3, 16)
+    assert outputs["recon_rgb"].shape == (1, 2, 3, 3, 16, 16)
+    assert outputs["commitment_loss"].ndim == 0

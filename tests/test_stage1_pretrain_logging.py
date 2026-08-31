@@ -35,11 +35,16 @@ def test_compute_reconstruction_metrics_and_wandb_media_contract(monkeypatch):
     metrics = stage1.compute_reconstruction_metrics(outputs, batch_data, loss_dict, codebook_size=16)
     assert {
         "rgb_mae",
+        "rgb_mse",
+        "rgb_psnr",
+        "rgb_high_frequency_l1",
+        "rgb_gradient_l1",
         "depth_mae",
         "normal_cosine",
         "mask_entropy",
         "sid_unique_tokens",
         "sid_code_usage_fraction",
+        "slot_pairwise_mask_overlap",
     }.issubset(metrics)
 
     assert stage1._image_array(batch_data["frames"]["rgb"][0], "rgb").dtype.name == "uint8"

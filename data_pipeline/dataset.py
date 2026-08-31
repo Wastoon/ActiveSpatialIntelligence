@@ -315,7 +315,23 @@ class EmbodiedSpatialDataset(Dataset):
             # 统一深度通道维度：1 通道补齐到 3 通道 (对应 RVQ Engine 的 feature_projection 维度要求 774 = 768+3+3)
             depth = self._expand_depth_channels(depth)
             
-            cam_pose, has_real_pose = self._read_matrix_sequence(root, "ego_motion", start_idx, required=True)
+            # ADT stores ego_motion as world<-device.  For metric object
+            # memory we need the calibrated world<-camera pose instead.
+            # Keep ego_motion in the public sample for compatibility, but
+            # prefer camera_pose_world whenever it is available.
+            ego_motion, has_real_ego_motion = self._read_matrix_sequence(
+                root, "ego_motion", start_idx, required=True
+            )
+            if "camera_pose_world" in root:
+                cam_pose, has_real_pose = self._read_matrix_sequence(
+                    root, "camera_pose_world", start_idx, required=False
+                )
+            else:
+                # Legacy/OXE files only expose ego_motion. Preserve their
+                # behavior without passing a [T,4,4] sequence as a default
+                # single-frame matrix to _read_matrix_sequence.
+                cam_pose = ego_motion.clone()
+                has_real_pose = False
             
             default_intrinsics = torch.tensor(
                 [[50.0, 0.0, self.target_size[1] / 2.0],
@@ -357,7 +373,9 @@ class EmbodiedSpatialDataset(Dataset):
                 },
                 "siglip_features": siglip,
                 "cam_pose": cam_pose,
-                "ego_motion": cam_pose,
+                "camera_pose_world": cam_pose,
+                "ego_motion": ego_motion,
+                "has_real_ego_motion": has_real_ego_motion,
                 "cam_intrinsics": cam_intrinsics,
                 "has_real_pose": has_real_pose,
                 "has_real_intrinsics": has_real_intrinsics,
